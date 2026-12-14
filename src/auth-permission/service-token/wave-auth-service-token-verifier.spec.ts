@@ -109,6 +109,16 @@ describe('WaveAuthServiceTokenVerifier', () => {
     await expect(verifier().verify(token)).resolves.toBeDefined();
   });
 
+  it.each([
+    ['baseUrl', { baseUrl: '' }],
+    ['issuer', { issuer: ' ' }],
+    ['audience', { audience: '' }],
+  ])('refuses to be created with an empty %s', (option, override) => {
+    const options = { baseUrl: BASE_URL, issuer: ISSUER, audience: AUDIENCE, ...override };
+
+    expect(() => new WaveAuthServiceTokenVerifier(options)).toThrow(new RegExp(`non-empty ${option}`));
+  });
+
   describe('refuses with SessionTokenInvalidError', () => {
     it.each<[string, () => Promise<string>]>([
       ['a user token typed JWT', () => sign({ header: { typ: 'JWT' } })],
