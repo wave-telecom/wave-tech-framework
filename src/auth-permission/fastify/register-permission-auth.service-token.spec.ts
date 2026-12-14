@@ -148,6 +148,43 @@ describe('registerPermissionAuth with acceptsServiceToken', () => {
     expect(res.statusCode).toBe(status);
   });
 
+  it.each([
+    ['an empty scope', ''],
+    ['a scope holding only other permissions', 'usage.other'],
+  ])('denies %s with 403', async (description, scope) => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/consumptions',
+      headers: bearer(await signServiceToken({ scope })),
+    });
+
+    expect(res.statusCode).toBe(403);
+  });
+
+  it('answers 401 to an invalid service token', async () => {
+    const res = await app.inject({
+      method: 'POST',
+      url: '/consumptions',
+      headers: bearer('not-a-jwt'),
+    });
+
+    expect(res.statusCode).toBe(401);
+  });
+
+  it('answers 401 to a bearer-only request on a route that accepts no bearer token', async () => {
+    await app.close();
+    app = buildApp(validator, { ...routes, 'GET /listing': { permissionName: PERMISSION } });
+
+    const res = await app.inject({
+      method: 'GET',
+      url: '/listing',
+      headers: bearer(await signServiceToken()),
+    });
+
+    expect(res.statusCode).toBe(401);
+    expect(validator.calls).toHaveLength(0);
+  });
+
   it('takes the x-api-key path when an API key is also sent, ignoring the bearer token', async () => {
     const res = await app.inject({
       method: 'POST',
