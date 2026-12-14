@@ -23,6 +23,11 @@ export function resolveApiKeyHeaders(
           `${routeKey} sets acceptsSessionToken but ${registrar} reads the API key from the authorization header "${authorizationHeader}"`,
         );
       }
+      if (route.acceptsServiceToken === true) {
+        throw new Error(
+          `${routeKey} sets acceptsServiceToken but ${registrar} reads the API key from the authorization header "${authorizationHeader}"`,
+        );
+      }
     }
   }
 

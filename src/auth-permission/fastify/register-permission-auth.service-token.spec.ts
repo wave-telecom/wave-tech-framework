@@ -244,3 +244,87 @@ describe('registerPermissionAuth with acceptsServiceToken', () => {
     expect(statusCode).toBe(400);
   });
 });
+
+describe('registerPermissionAuth registration with acceptsServiceToken', () => {
+  let app: FastifyInstance;
+  const verifier = (): WaveAuthServiceTokenVerifier =>
+    new WaveAuthServiceTokenVerifier({ baseUrl: BASE_URL, issuer: ISSUER, audience: AUDIENCE });
+
+  beforeEach(() => {
+    vi.stubGlobal('fetch', () =>
+      Promise.resolve(new Response(JSON.stringify({ keys: [publicJwk] }), { status: 200 })),
+    );
+    app = Fastify({ logger: false });
+    app.setErrorHandler(errorHandler);
+  });
+
+  afterEach(async () => {
+    await app.close();
+    vi.unstubAllGlobals();
+  });
+
+  it('throws naming the route when no serviceTokenVerifier is given', () => {
+    expect(() =>
+      registerPermissionAuth(app, {
+        validator: new RecordingValidator(),
+        routes: { 'POST /consumptions': { permissionName: PERMISSION, acceptsServiceToken: true } },
+      }),
+    ).toThrow(/POST \/consumptions sets acceptsServiceToken .*serviceTokenVerifier/);
+  });
+
+  it('throws naming the route when the API key is read from the authorization header', () => {
+    expect(() =>
+      registerPermissionAuth(app, {
+        validator: new RecordingValidator(),
+        serviceTokenVerifier: verifier(),
+        apiKeyHeader: 'authorization',
+        routes: { 'POST /consumptions': { permissionName: PERMISSION, acceptsServiceToken: true } },
+      }),
+    ).toThrow(/POST \/consumptions sets acceptsServiceToken .*authorization header/);
+  });
+
+  it('throws naming the route when it also accepts the session token', () => {
+    expect(() =>
+      registerPermissionAuth(app, {
+        validator: new RecordingValidator(),
+        serviceTokenVerifier: verifier(),
+        sessionTokenVerifier: { verify: () => Promise.resolve({ sub: 'k', brokers: [] }) },
+        routes: {
+          'POST /consumptions': {
+            permissionName: PERMISSION,
+            acceptsServiceToken: true,
+            acceptsSessionToken: true,
+          },
+        },
+      }),
+    ).toThrow(/POST \/consumptions sets both acceptsServiceToken and acceptsSessionToken/);
+  });
+
+  it('applies the service token path to an ad hoc route given to assertHasPermission', async () => {
+    const assertHasPermission = registerPermissionAuth(app, {
+      validator: new RecordingValidator(),
+      serviceTokenVerifier: verifier(),
+      routes: {},
+      publicPaths: ['/webhook'],
+    });
+    app.post('/webhook', async (request) => {
+      await assertHasPermission(request, { permissionName: 'usage.webhook', acceptsServiceToken: true });
+      return { scope: requireBrokerContext(request).scope };
+    });
+
+    const granted = await app.inject({
+      method: 'POST',
+      url: '/webhook',
+      headers: bearer(await signServiceToken({ scope: 'usage.webhook' })),
+    });
+    const denied = await app.inject({
+      method: 'POST',
+      url: '/webhook',
+      headers: bearer(await signServiceToken({ scope: PERMISSION })),
+    });
+
+    expect(granted.statusCode).toBe(200);
+    expect(granted.json()).toEqual({ scope: ['sabesp'] });
+    expect(denied.statusCode).toBe(403);
+  });
+});
