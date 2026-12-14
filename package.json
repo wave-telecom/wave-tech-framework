@@ -1,6 +1,6 @@
 {
   "name": "@wave-tech/framework",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "wave tech team shared utils framework",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -27,7 +27,7 @@
     "@prisma/client": ">=6.3.1",
     "@types/express": "^5.0.0",
     "express": "^5.0.0",
-    "fastify": "^5.0.0"
+    "fastify": "^5.12.9"
   },
   "peerDependenciesMeta": {
     "@dbos-inc/dbos-sdk": {
@@ -69,7 +69,7 @@
     "eslint-plugin-node": "^11.1.0",
     "eslint-plugin-promise": "^7.2.1",
     "express": "^5.0.0",
-    "fastify": "^5.11.2",
+    "fastify": "^5.12.9",
     "globals": "^15.14.0",
     "husky": "^9.1.7",
     "ts-node": "^10.9.2",
