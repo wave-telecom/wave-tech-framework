@@ -37,6 +37,8 @@ export interface RouteProperties {
    * can't take back — so a route that opts in is *not* permission-checked
    * when authenticated this way: the opt-in itself is the authorization
    * decision, trusting only the token's broker scope. Defaults to `false`.
+   *
+   * @deprecated Use `acceptsServiceToken`, which authorizes the route by the token's `scope`.
    */
   acceptsSessionToken?: boolean;
   acceptsServiceToken?: boolean;
