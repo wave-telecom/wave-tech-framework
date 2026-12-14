@@ -1,10 +1,21 @@
-import { createLocalJWKSet, errors, type JSONWebKeySet, type JWTVerifyGetKey } from 'jose';
+import {
+  createLocalJWKSet,
+  errors,
+  importJWK,
+  type JSONWebKeySet,
+  type JWK,
+  type JWTVerifyGetKey,
+} from 'jose';
 import { Logger } from '../../core/logger';
 
 const FETCH_TIMEOUT_MS = 5_000;
 const REFRESH_INTERVAL_MS = 10 * 60_000;
 const RETRY_WITH_KEYS_MS = 60_000;
 const RETRY_WITHOUT_KEYS_MS = 5_000;
+const SIGNING_ALGORITHM_BY_KEY_TYPE: ReadonlyMap<string, string> = new Map([
+  ['RSA', 'RS256'],
+  ['EC', 'ES256'],
+]);
 
 type LocalKeySet = ReturnType<typeof createLocalJWKSet>;
 
@@ -98,11 +109,27 @@ export class JwksCache {
       throw new Error(`JWKS answered ${response.status}`);
     }
     const body = (await response.json()) as Partial<JSONWebKeySet>;
-    if (!Array.isArray(body.keys) || body.keys.length === 0) {
-      throw new Error('JWKS body carries no keys');
+    if (!Array.isArray(body.keys) || !(await hasUsableKey(body.keys))) {
+      throw new Error('JWKS body carries no usable signing key');
     }
     return body as JSONWebKeySet;
   }
+}
+
+async function hasUsableKey(keys: readonly JWK[]): Promise<boolean> {
+  const results = await Promise.all(keys.map(async (key) => {
+    const alg = SIGNING_ALGORITHM_BY_KEY_TYPE.get(String(key.kty));
+    if (alg === undefined || key.use === 'enc') {
+      return false;
+    }
+    try {
+      await importJWK(key, alg);
+      return true;
+    } catch {
+      return false;
+    }
+  }));
+  return results.includes(true);
 }
 
 const describeFailure = (cause: unknown): string =>

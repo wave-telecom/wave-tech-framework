@@ -198,6 +198,7 @@ describe('registerPermissionAuth with acceptsServiceToken', () => {
 
   it.each([
     ['narrows to the broker the header selects', ['sabesp', 'tim'], { [BROKER_ID_HEADER]: 'sabesp' }, '/listing', 200, { scope: ['sabesp'] }],
+    ['selects a broker the token repeats', ['sabesp', 'sabesp', 'tim'], { [BROKER_ID_HEADER]: 'sabesp' }, '/consumptions', 200, { scope: ['sabesp'] }],
     ['denies a broker the token does not carry', ['sabesp', 'tim'], { [BROKER_ID_HEADER]: 'other' }, '/listing', 403, undefined],
     ['denies a token with no broker', [], {}, '/consumptions', 403, undefined],
     ['asks to pick one of two brokers on a single-broker route', ['sabesp', 'tim'], {}, '/consumptions', 400, undefined],

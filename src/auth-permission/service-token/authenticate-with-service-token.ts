@@ -22,7 +22,7 @@ export async function authenticateWithServiceToken(
     : readBrokerId(request, brokerIdHeader, brokerIdMaxLength);
   const brokers = brokerId === undefined
     ? claims.brokers
-    : claims.brokers.filter((broker) => broker === brokerId);
+    : claims.brokers.includes(brokerId) ? [brokerId] : [];
   return resolveBrokerScope(
     request,
     route,
