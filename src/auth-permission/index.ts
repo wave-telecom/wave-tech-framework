@@ -6,6 +6,9 @@ export type {
 export { WaveAuthPermissionValidator } from './api-key/wave-auth-permission-validator';
 export type { SessionTokenClaims, SessionTokenVerifier } from './session-token/session-token-verifier';
 export { WaveAuthSessionTokenVerifier } from './session-token/wave-auth-session-token-verifier';
+export type { ServiceTokenClaims, ServiceTokenVerifier } from './service-token/service-token-verifier';
+export { WaveAuthServiceTokenVerifier } from './service-token/wave-auth-service-token-verifier';
+export type { WaveAuthServiceTokenVerifierOptions } from './service-token/wave-auth-service-token-verifier';
 export { correlationHeaders } from './shared/correlation-headers';
 
 export type { RouteProperties } from './route-properties';

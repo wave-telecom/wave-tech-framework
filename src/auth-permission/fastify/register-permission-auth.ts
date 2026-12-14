@@ -2,11 +2,14 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import fastifyRateLimit, { type CreateRateLimitOptions } from '@fastify/rate-limit';
 import type { PermissionValidator } from '../api-key/permission-validator';
 import type { SessionTokenVerifier } from '../session-token/session-token-verifier';
+import type { ServiceTokenVerifier } from '../service-token/service-token-verifier';
 import { PermissionValidatorUnauthorizedError } from '../errors/permission-validator-unauthorized-error';
 import { PermissionDeniedError } from '../errors/permission-denied-error';
 import type { RouteProperties } from '../route-properties';
 import { checkAnyApiKeyPermission } from '../api-key/check-api-key-permission';
 import { authenticateWithSessionToken } from '../session-token/authenticate-with-session-token';
+import { authenticateWithServiceToken } from '../service-token/authenticate-with-service-token';
+import { assertServiceTokenRoutes } from '../shared/service-token-routes';
 import { resolveApiKeyHeaders } from '../shared/api-key-headers';
 import { readApiKeys, readBearerToken } from '../shared/read-credentials';
 import { credentialRateLimitKeys } from './rate-limit/rate-limit-key';
@@ -40,6 +43,7 @@ export interface PermissionAuthOptions {
   apiKeyHeader?: string | readonly string[];
   /** Required when any route in `routes` sets `acceptsSessionToken: true`. */
   sessionTokenVerifier?: SessionTokenVerifier;
+  serviceTokenVerifier?: ServiceTokenVerifier;
   authorizationHeader?: string;
   brokerIdHeader?: string;
   brokerIdMaxLength?: number;
@@ -135,6 +139,8 @@ export function registerPermissionAuth(
     }
   }
 
+  assertServiceTokenRoutes(options.routes, options.serviceTokenVerifier, 'registerPermissionAuth');
+
   const apiKeyHeaders = resolveApiKeyHeaders(
     options.apiKeyHeader ?? API_KEY_HEADER,
     authorizationHeader,
@@ -177,6 +183,23 @@ export function registerPermissionAuth(
     }
 
     const token = readBearerToken(waveRequest, authorizationHeader);
+    if (token !== undefined && route.acceptsServiceToken === true) {
+      if (options.serviceTokenVerifier === undefined) {
+        throw new Error('acceptsServiceToken route reached with no serviceTokenVerifier configured');
+      }
+      const ctx = await authenticateWithServiceToken(
+        waveRequest,
+        route,
+        token,
+        options.serviceTokenVerifier,
+        brokerIdHeader,
+        brokerIdMaxLength,
+      );
+      if (ctx !== undefined) {
+        request.brokerContext = ctx;
+      }
+      return;
+    }
     if (token === undefined || route.acceptsSessionToken !== true) {
       throw new PermissionValidatorUnauthorizedError();
     }
