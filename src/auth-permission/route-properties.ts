@@ -39,6 +39,7 @@ export interface RouteProperties {
    * decision, trusting only the token's broker scope. Defaults to `false`.
    */
   acceptsSessionToken?: boolean;
+  acceptsServiceToken?: boolean;
   /**
    * Set to `false` for a route that isn't scoped to any particular
    * broker at all — e.g. a tenant-wide operation, authorized for the
