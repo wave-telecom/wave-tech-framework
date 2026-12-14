@@ -136,7 +136,8 @@ describe('WaveAuthServiceTokenVerifier', () => {
       ['alg none', () => Promise.resolve(unsigned({ alg: 'none', kid: KID, typ: 'at+jwt' }))],
       ['a string that is not a JWT', () => Promise.resolve('not-a-jwt')],
     ])('%s', async (description, token) => {
-      await expect(verifier().verify(await token())).rejects.toBeInstanceOf(SessionTokenInvalidError);
+      const rejection = verifier().verify(await token());
+      await expect(rejection).rejects.toBeInstanceOf(SessionTokenInvalidError);
     });
 
     it('a token whose issuer lacks the trailing slash the configured issuer has', async () => {
