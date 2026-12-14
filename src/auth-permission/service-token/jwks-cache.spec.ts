@@ -188,6 +188,11 @@ describe('WaveAuthServiceTokenVerifier JWKS cache', () => {
       ['a 503', failingWith(503)],
       ['a 200 whose body is not JSON', () => Promise.resolve(new Response('<html>'))],
       ['a JWKS with no keys', () => Promise.resolve(new Response('{"keys":[]}', { status: 200 }))],
+      ['a JWKS whose only key is not a key', () => Promise.resolve(new Response('{"keys":[{"foo":"bar"}]}'))],
+      [
+        'a JWKS whose only RSA key lacks its modulus',
+        () => Promise.resolve(new Response('{"keys":[{"kty":"RSA","kid":"x"}]}')),
+      ],
       ['a network error', () => Promise.reject(new TypeError('fetch failed'))],
     ])('keeps the last good copy after %s', async (description, responder) => {
       const verifier = createVerifier();
