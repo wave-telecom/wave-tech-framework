@@ -8,6 +8,7 @@ import type {
   PermissionValidator,
 } from './permission-validator';
 import { correlationHeaders } from '../shared/correlation-headers';
+import { describeFailure } from '../shared/describe-failure';
 
 /** Not version-prefixed: this is the path wave-auth-api itself publishes. */
 const VALIDATE_PATH = '/auth/permissions/validate';
@@ -109,6 +110,3 @@ const readJsonBody = async (response: Response): Promise<unknown> => {
     );
   }
 };
-
-const describeFailure = (cause: unknown): string =>
-  cause instanceof Error ? `${cause.name}: ${cause.message}` : 'unknown transport failure';

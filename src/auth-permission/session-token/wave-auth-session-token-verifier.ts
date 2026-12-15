@@ -2,6 +2,7 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { z } from 'zod';
 import { SessionTokenInvalidError } from '../errors/session-token-invalid-error';
 import type { SessionTokenClaims, SessionTokenVerifier } from './session-token-verifier';
+import { describeFailure } from '../shared/describe-failure';
 
 /** Not version-prefixed: this is the path wave-auth-api itself publishes. */
 const JWKS_PATH = '/.well-known/jwks.json';
@@ -55,6 +56,3 @@ export class WaveAuthSessionTokenVerifier implements SessionTokenVerifier {
     }
   }
 }
-
-const describeFailure = (cause: unknown): string =>
-  cause instanceof Error ? `${cause.name}: ${cause.message}` : 'unknown verification failure';

@@ -7,6 +7,7 @@ import {
   type JWTVerifyGetKey,
 } from 'jose';
 import { Logger } from '../../core/logger';
+import { describeFailure } from '../shared/describe-failure';
 
 const FETCH_TIMEOUT_MS = 5_000;
 const REFRESH_INTERVAL_MS = 10 * 60_000;
@@ -131,6 +132,3 @@ async function hasUsableKey(keys: readonly JWK[]): Promise<boolean> {
   }));
   return results.includes(true);
 }
-
-const describeFailure = (cause: unknown): string =>
-  cause instanceof Error ? `${cause.name}: ${cause.message}` : 'unknown failure';
