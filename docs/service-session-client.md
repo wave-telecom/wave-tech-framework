@@ -33,7 +33,7 @@ const response = await usageApi.fetch(`${usageApiUrl}/api/private/consumptions`,
 
 | Opção | Obrigatória | O que é |
 | --- | --- | --- |
-| `baseUrl` | sim | URL da Auth API, https (http só em `localhost` ou `127.0.0.1`); o cliente acrescenta `/auth/session` |
+| `baseUrl` | sim | raiz da Auth API, a mesma `AUTH_API_BASE_URL` do `WaveAuthPermissionValidator`; https (http só em `localhost` ou `127.0.0.1`). O cliente acrescenta o caminho da própria Auth API, `/auth/session`. Atrás do load balancer do tenant a raiz é `https://<domínio>/auth`, que o load balancer reescreve para `/`, então a troca vai para `https://<domínio>/auth/auth/session`; direto no Cloud Run, a raiz é a URL do serviço |
 | `audience` | sim | audiência do token, por exemplo `wave-usage-api` |
 | `apiKey` | sim | API key do serviço, com `auth.session.create` e as permissões das rotas que ele chama |
 | `timeoutMs` | não | tempo máximo da troca, 5000 por padrão |
