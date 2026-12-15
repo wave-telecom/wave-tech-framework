@@ -698,3 +698,64 @@ describe('ServiceSessionClient - contract', () => {
     );
   });
 });
+
+describe('ServiceSessionClient - failures across the grace window', () => {
+  beforeEach(() => {
+    vi.spyOn(Logger, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(Logger, 'error').mockImplementation(() => undefined);
+  });
+
+  it('exchanges again under the grace window once the Auth API is back after failed renewals', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    network.authApi = issuing({ lifetimeSeconds: 600 });
+    const client = createClient();
+    const first = await client.getToken();
+    network.authApi = answering(503);
+
+    advance(455 * SECOND);
+    expect(await client.getToken()).toBe(first);
+    await flush();
+    advance(65 * SECOND);
+    expect(await client.getToken()).toBe(first);
+    await flush();
+    expect(network.sessionCalls).toHaveLength(3);
+
+    network.authApi = issuing({ lifetimeSeconds: 600 });
+    advance(55 * SECOND);
+    const next = await client.getToken();
+
+    expect(next).not.toBe(first);
+    expect(network.sessionCalls).toHaveLength(4);
+  });
+
+  it('treats a session response cut off by the timeout as unavailable for 5 s', async () => {
+    vi.unstubAllGlobals();
+    let requests = 0;
+    const { server, url } = await listen((request, response) => {
+      requests += 1;
+      response.writeHead(200, { 'content-type': 'application/json' });
+      response.write('{"token":"');
+    });
+    try {
+      const client = new ServiceSessionClient({
+        baseUrl: url,
+        audience: AUDIENCE,
+        apiKey: API_KEY,
+        timeoutMs: 100,
+      });
+
+      const failure = await client.getToken().catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(ServiceSessionUnavailableError);
+      expect(Logger.warn).toHaveBeenCalledWith(
+        'Service session exchange failed',
+        expect.objectContaining({ keepsCurrentToken: false }),
+      );
+
+      advance(5 * SECOND);
+      await client.getToken().catch(() => undefined);
+      expect(requests).toBe(2);
+    } finally {
+      await close(server);
+    }
+  });
+});

@@ -34,7 +34,7 @@ type SessionError = ServiceSessionRejectedError | ServiceSessionUnavailableError
 
 interface Failure {
   error: SessionError;
-  retryAt: number;
+  failedAt: number;
 }
 
 interface Session {
@@ -128,7 +128,13 @@ export class ServiceSessionClient {
   }
 
   private coolingDown(now: number): boolean {
-    return this.failure !== undefined && now < this.failure.retryAt;
+    if (this.failure === undefined) {
+      return false;
+    }
+    const delay = this.failure.error instanceof ServiceSessionRejectedError
+      ? RETRY_AFTER_REJECTION_MS
+      : this.usableSession(now) === undefined ? RETRY_WITHOUT_TOKEN_MS : RETRY_WITH_TOKEN_MS;
+    return now < this.failure.failedAt + delay;
   }
 
   private exchange(): Promise<Session> {
@@ -161,10 +167,7 @@ export class ServiceSessionClient {
     const now = Date.now();
     const keepsCurrentToken = this.usableSession(now) !== undefined;
     const rejected = error instanceof ServiceSessionRejectedError;
-    const delay = rejected
-      ? RETRY_AFTER_REJECTION_MS
-      : keepsCurrentToken ? RETRY_WITH_TOKEN_MS : RETRY_WITHOUT_TOKEN_MS;
-    this.failure = { error, retryAt: now + delay };
+    this.failure = { error, failedAt: now };
     const metadata = {
       url: this.sessionUrl,
       audience: this.audience,
@@ -183,6 +186,7 @@ export class ServiceSessionClient {
     const response = await this.post();
     const status = response.status;
     if (status === TOO_MANY_REQUESTS || status >= SERVER_ERROR) {
+      await response.body?.cancel();
       throw new ServiceSessionUnavailableError(`${this.sessionUrl} responded ${status}`, status);
     }
     if (status !== OK) {
@@ -291,9 +295,15 @@ const isReplayable = (body: RequestInit['body']): boolean =>
   body instanceof FormData;
 
 const readToken = async (response: Response): Promise<string> => {
+  let text: string;
+  try {
+    text = await response.text();
+  } catch (cause) {
+    throw new ServiceSessionUnavailableError(`the session response was cut off - ${describeFailure(cause)}`, OK);
+  }
   let body: unknown;
   try {
-    body = await response.json();
+    body = JSON.parse(text);
   } catch {
     throw rejectedToken('the session response is not JSON');
   }
