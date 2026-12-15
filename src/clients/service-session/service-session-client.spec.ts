@@ -49,6 +49,7 @@ interface Call {
   method: string;
   headers: Headers;
   body: string | undefined;
+  rawBody: RequestInit['body'];
   redirect: RequestRedirect | undefined;
 }
 
@@ -81,6 +82,7 @@ class Network {
       method: init.method ?? 'GET',
       headers: new Headers(init.headers),
       body: typeof init.body === 'string' ? init.body : undefined,
+      rawBody: init.body,
       redirect: init.redirect,
     };
     if (call.url === SESSION_URL) {
@@ -314,5 +316,134 @@ describe('ServiceSessionClient - renewal before expiry', () => {
     const logged = JSON.stringify(warn.mock.calls);
     expect(logged).not.toContain(first);
     expect(logged).not.toContain(API_KEY);
+  });
+});
+
+const unauthorizedFor = (...rejected: string[]): Responder => (call) =>
+  Promise.resolve(new Response('{}', {
+    status: rejected.some((token) => call.headers.get('authorization') === `Bearer ${token}`) ? 401 : 200,
+  }));
+
+describe('ServiceSessionClient - 401 from the Usage API', () => {
+  it('renews once and repeats the same call with the new token', async () => {
+    const client = createClient();
+    const first = await client.getToken();
+    network.usageApi = unauthorizedFor(first);
+
+    const response = await client.fetch(USAGE_URL, {
+      method: 'POST',
+      body: '{"reading":1}',
+      headers: { 'x-tenant-id': 'sabesp' },
+    });
+
+    expect(response.status).toBe(200);
+    expect(network.sessionCalls).toHaveLength(2);
+    const [rejected, repeated] = network.usageCalls;
+    const renewed = await client.getToken();
+    expect(repeated.headers.get('authorization')).toBe(`Bearer ${renewed}`);
+    expect(renewed).not.toBe(first);
+    for (const call of [rejected, repeated]) {
+      expect(call.url).toBe(USAGE_URL);
+      expect(call.method).toBe('POST');
+      expect(call.body).toBe('{"reading":1}');
+      expect(call.headers.get('x-tenant-id')).toBe('sabesp');
+    }
+  });
+
+  it('hands back the second 401 without another renewal', async () => {
+    const client = createClient();
+    network.usageApi = answering(401);
+
+    const response = await client.fetch(USAGE_URL);
+
+    expect(response.status).toBe(401);
+    expect(network.sessionCalls).toHaveLength(2);
+    expect(network.usageCalls).toHaveLength(2);
+  });
+
+  it('shares one renewal among concurrent calls rejected with the same token', async () => {
+    const client = createClient();
+    const first = await client.getToken();
+    network.usageApi = unauthorizedFor(first);
+
+    const responses = await Promise.all(Array.from({ length: 10 }, () => client.fetch(USAGE_URL)));
+
+    const statuses = responses.map((response) => response.status);
+    expect(statuses).toEqual(Array.from({ length: 10 }, () => 200));
+    expect(network.sessionCalls).toHaveLength(2);
+    const renewed = await client.getToken();
+    expect(network.bearers().filter((bearer) => bearer === `Bearer ${renewed}`)).toHaveLength(10);
+  });
+
+  it('repeats with the current token without renewing when the rejected one is already replaced', async () => {
+    const client = createClient();
+    const first = await client.getToken();
+    const second = await client.renewAfterUnauthorized(first);
+
+    expect(await client.renewAfterUnauthorized(first)).toBe(second);
+    expect(network.sessionCalls).toHaveLength(2);
+  });
+
+  it('forces at most one renewal a minute while the Usage API rejects every token', async () => {
+    const client = createClient();
+    network.usageApi = answering(401);
+
+    const statuses = new Set<number>();
+    for (let call = 0; call < 600; call += 1) {
+      statuses.add((await client.fetch(USAGE_URL)).status);
+      advance(99);
+    }
+
+    expect(statuses).toEqual(new Set([401]));
+    expect(network.sessionCalls).toHaveLength(2);
+
+    advance(MINUTE);
+    await client.fetch(USAGE_URL);
+    expect(network.sessionCalls).toHaveLength(3);
+  });
+
+  it.each([403, 500, 503, 429])('hands back a %s without renewing or repeating', async (status) => {
+    const client = createClient();
+    network.usageApi = answering(status);
+
+    const response = await client.fetch(USAGE_URL);
+
+    expect(response.status).toBe(status);
+    expect(network.sessionCalls).toHaveLength(1);
+    expect(network.usageCalls).toHaveLength(1);
+  });
+
+  it.each([
+    ['no body', undefined],
+    ['a string', 'text'],
+    ['URLSearchParams', new URLSearchParams({ a: '1' })],
+    ['a Uint8Array', new Uint8Array([1, 2])],
+    ['a Blob', new Blob(['blob'])],
+    ['FormData', new FormData()],
+  ])('repeats a call with %s after a 401', async (label, body) => {
+    const client = createClient();
+    network.usageApi = unauthorizedFor(await client.getToken());
+
+    const response = await client.fetch(USAGE_URL, { method: 'POST', body });
+
+    expect(response.status).toBe(200);
+    expect(network.usageCalls).toHaveLength(2);
+    expect(network.usageCalls[1].rawBody, label).toBe(body);
+  });
+
+  it('does not repeat a call whose body is a stream', async () => {
+    const client = createClient();
+    network.usageApi = answering(401);
+    const body = new ReadableStream({
+      start(controller) {
+        controller.close();
+      },
+    });
+
+    const response = await client.fetch(USAGE_URL, { method: 'POST', body, duplex: 'half' } as RequestInit);
+
+    expect(response.status).toBe(401);
+    expect(network.sessionCalls).toHaveLength(1);
+    expect(network.usageCalls).toHaveLength(1);
   });
 });

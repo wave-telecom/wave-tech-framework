@@ -11,6 +11,8 @@ const RENEW_SPREAD_FRACTION = 0.1;
 const MAX_GRACE_MS = 30 * SECOND_MS;
 const GRACE_FRACTION = 0.1;
 const RETRY_WITH_TOKEN_MS = 60 * SECOND_MS;
+const FORCED_RENEWAL_INTERVAL_MS = 60 * SECOND_MS;
+const UNAUTHORIZED = 401;
 
 export interface ServiceSessionClientOptions {
   baseUrl: string;
@@ -34,6 +36,7 @@ export class ServiceSessionClient {
   private session: Session | undefined;
   private exchanging: Promise<Session> | undefined;
   private retryAt = Number.NEGATIVE_INFINITY;
+  private lastForcedAt = Number.NEGATIVE_INFINITY;
 
   constructor(options: ServiceSessionClientOptions) {
     this.sessionUrl = `${options.baseUrl.replace(/\/+$/, '')}${SESSION_PATH}`;
@@ -54,9 +57,34 @@ export class ServiceSessionClient {
     return session.token;
   }
 
+  async renewAfterUnauthorized(rejected: string): Promise<string> {
+    if (this.exchanging !== undefined) {
+      return (await this.exchanging).token;
+    }
+    const now = Date.now();
+    const current = this.usableSession(now);
+    if (current !== undefined && current.token !== rejected) {
+      return current.token;
+    }
+    if (now - this.lastForcedAt < FORCED_RENEWAL_INTERVAL_MS) {
+      return current?.token ?? rejected;
+    }
+    this.lastForcedAt = now;
+    return (await this.exchange()).token;
+  }
+
   async fetch(input: string | URL, init: RequestInit = {}): Promise<Response> {
     const token = await this.getToken();
-    return fetch(input, withBearer(init, token));
+    const response = await fetch(input, withBearer(init, token));
+    if (response.status !== UNAUTHORIZED || !isReplayable(init.body)) {
+      return response;
+    }
+    const renewed = await this.renewAfterUnauthorized(token);
+    if (renewed === token) {
+      return response;
+    }
+    await response.body?.cancel();
+    return fetch(input, withBearer(init, renewed));
   }
 
   private usableSession(now: number): Session | undefined {
@@ -145,6 +173,16 @@ const withBearer = (init: RequestInit, token: string): RequestInit => {
   headers.set('authorization', `Bearer ${token}`);
   return { ...init, headers };
 };
+
+const isReplayable = (body: RequestInit['body']): boolean =>
+  body === undefined ||
+  body === null ||
+  typeof body === 'string' ||
+  body instanceof URLSearchParams ||
+  body instanceof ArrayBuffer ||
+  ArrayBuffer.isView(body) ||
+  body instanceof Blob ||
+  body instanceof FormData;
 
 const readToken = async (response: Response): Promise<string> => {
   const body: unknown = await response.json();
