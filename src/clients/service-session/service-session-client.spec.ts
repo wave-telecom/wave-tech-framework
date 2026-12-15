@@ -609,3 +609,92 @@ describe('ServiceSessionClient - Auth API refusals without a loop', () => {
     expect(network.sessionCalls).toHaveLength(0);
   });
 });
+
+describe('ServiceSessionClient - contract', () => {
+  it.each<[string, Partial<ConstructorParameters<typeof ServiceSessionClient>[0]>, string]>([
+    ['a relative baseUrl', { baseUrl: '/auth' }, 'baseUrl'],
+    ['a baseUrl without scheme', { baseUrl: 'auth.internal.example' }, 'baseUrl'],
+    ['a public http baseUrl', { baseUrl: 'http://auth.internal.example' }, 'baseUrl'],
+    ['an empty audience', { audience: ' ' }, 'audience'],
+    ['an empty apiKey', { apiKey: '' }, 'apiKey'],
+    ['an apiKey that is not a string', { apiKey: (() => API_KEY) as unknown as string }, 'apiKey'],
+    ['a zero timeout', { timeoutMs: 0 }, 'timeoutMs'],
+    ['a NaN timeout', { timeoutMs: Number.NaN }, 'timeoutMs'],
+  ])('refuses %s naming the option', (caseName, override, option) => {
+    expect(() => new ServiceSessionClient({
+      baseUrl: BASE_URL,
+      audience: AUDIENCE,
+      apiKey: API_KEY,
+      ...override,
+    })).toThrow(option);
+  });
+
+  it.each(['http://localhost:3000', 'http://127.0.0.1:8080', 'https://auth.internal.example/auth'])(
+    'accepts %s as baseUrl', (baseUrl) => {
+      const options = { baseUrl, audience: AUDIENCE, apiKey: API_KEY };
+      const create = () => new ServiceSessionClient(options);
+      expect(create).not.toThrow();
+    });
+
+  it('sends the apiKey option even when an environment variable holds another key', async () => {
+    vi.stubEnv('WAVE_AUTH_API_KEY', 'key-from-env');
+    vi.stubEnv('API_KEY', 'key-from-env');
+
+    await createClient().getToken();
+
+    expect(network.sessionCalls[0].headers.get('x-api-key')).toBe(API_KEY);
+    vi.unstubAllEnvs();
+  });
+
+  it('returns the rejected token without renewing while a forced renewal is throttled', async () => {
+    const client = createClient();
+    const first = await client.getToken();
+    const second = await client.renewAfterUnauthorized(first);
+
+    advance(30 * SECOND);
+    expect(await client.renewAfterUnauthorized(second)).toBe(second);
+    expect(network.sessionCalls).toHaveLength(2);
+  });
+
+  it('never logs the token or the API key', async () => {
+    const logged: unknown[] = [];
+    for (const level of ['debug', 'info', 'warn', 'error'] as const) {
+      vi.spyOn(Logger, level).mockImplementation((...args: unknown[]) => {
+        logged.push(args);
+      });
+    }
+    const userToken = await serviceToken({ typ: 'JWT', aud: undefined });
+    network.authApi = responding(JSON.stringify({ token: userToken }));
+    const refused = await createClient().getToken().catch((error: unknown) => error);
+
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    network.authApi = issuing();
+    const client = createClient();
+    const kept = await client.getToken();
+    network.authApi = answering(503);
+    advance(5_400 * SECOND);
+    await client.getToken();
+    await flush();
+
+    const text = JSON.stringify(logged) + String((refused as Error).message);
+    expect(logged.length).toBeGreaterThan(0);
+    for (const secret of [userToken, kept, API_KEY]) {
+      expect(text).not.toContain(secret);
+    }
+  });
+
+  it('warns when a second client is created for the same Auth API and audience', () => {
+    const warn = vi.spyOn(Logger, 'warn').mockImplementation(() => undefined);
+    const options = { baseUrl: 'https://auth.single.example', audience: AUDIENCE, apiKey: API_KEY };
+
+    new ServiceSessionClient(options);
+    new ServiceSessionClient({ ...options, audience: 'another-audience' });
+    expect(warn).not.toHaveBeenCalled();
+
+    new ServiceSessionClient(options);
+    expect(warn).toHaveBeenCalledWith(
+      'More than one ServiceSessionClient for the same Auth API and audience',
+      { url: 'https://auth.single.example/auth/session', audience: AUDIENCE },
+    );
+  });
+});

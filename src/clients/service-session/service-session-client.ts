@@ -18,6 +18,8 @@ const ACCESS_TOKEN_TYPE = 'at+jwt';
 const OK = 200;
 const TOO_MANY_REQUESTS = 429;
 const SERVER_ERROR = 500;
+const LOCAL_HOSTS: ReadonlySet<string> = new Set(['localhost', '127.0.0.1']);
+const instances = new Set<string>();
 const FORCED_RENEWAL_INTERVAL_MS = 60 * SECOND_MS;
 const UNAUTHORIZED = 401;
 
@@ -53,10 +55,11 @@ export class ServiceSessionClient {
   private lastForcedAt = Number.NEGATIVE_INFINITY;
 
   constructor(options: ServiceSessionClientOptions) {
-    this.sessionUrl = `${options.baseUrl.replace(/\/+$/, '')}${SESSION_PATH}`;
-    this.audience = options.audience;
-    this.apiKey = options.apiKey;
-    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
+    this.sessionUrl = `${requireBaseUrl(options.baseUrl).replace(/\/+$/, '')}${SESSION_PATH}`;
+    this.audience = requireText(options.audience, 'audience');
+    this.apiKey = requireText(options.apiKey, 'apiKey');
+    this.timeoutMs = requireTimeout(options.timeoutMs);
+    this.warnOnSecondInstance();
   }
 
   async getToken(): Promise<string> {
@@ -99,6 +102,17 @@ export class ServiceSessionClient {
     }
     await response.body?.cancel();
     return fetch(input, withBearer(init, renewed));
+  }
+
+  private warnOnSecondInstance(): void {
+    const instance = `${this.sessionUrl} ${this.audience}`;
+    if (instances.has(instance)) {
+      Logger.warn('More than one ServiceSessionClient for the same Auth API and audience', {
+        url: this.sessionUrl,
+        audience: this.audience,
+      });
+    }
+    instances.add(instance);
   }
 
   private usableSession(now: number): Session | undefined {
@@ -223,6 +237,41 @@ export class ServiceSessionClient {
     }
   }
 }
+
+const requireBaseUrl = (baseUrl: unknown): string => {
+  const url = typeof baseUrl === 'string' ? parseUrl(baseUrl) : undefined;
+  const allowed = url !== undefined &&
+    (url.protocol === 'https:' || (url.protocol === 'http:' && LOCAL_HOSTS.has(url.hostname)));
+  if (!allowed) {
+    throw new Error('ServiceSessionClient requires baseUrl to be an absolute https URL');
+  }
+  return baseUrl as string;
+};
+
+const parseUrl = (value: string): URL | undefined => {
+  try {
+    return new URL(value);
+  } catch {
+    return undefined;
+  }
+};
+
+const requireText = (value: unknown, name: string): string => {
+  if (typeof value !== 'string' || value.trim().length === 0) {
+    throw new Error(`ServiceSessionClient requires a non-empty ${name}`);
+  }
+  return value;
+};
+
+const requireTimeout = (timeoutMs: unknown): number => {
+  if (timeoutMs === undefined) {
+    return DEFAULT_TIMEOUT_MS;
+  }
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new Error('ServiceSessionClient requires timeoutMs to be a positive number');
+  }
+  return timeoutMs;
+};
 
 const withBearer = (init: RequestInit, token: string): RequestInit => {
   const headers = new Headers(init.headers);
