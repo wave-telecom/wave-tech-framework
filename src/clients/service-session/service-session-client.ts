@@ -1,10 +1,16 @@
 import { decodeJwt } from 'jose';
 import { correlationHeaders } from '../../auth-permission/shared/correlation-headers';
+import { Logger } from '../../core/logger';
 import { ServiceSessionUnavailableError } from './service-session-errors';
 
 const SESSION_PATH = '/auth/session';
 const DEFAULT_TIMEOUT_MS = 5_000;
 const SECOND_MS = 1_000;
+const RENEW_FROM_FRACTION = 0.75;
+const RENEW_SPREAD_FRACTION = 0.1;
+const MAX_GRACE_MS = 30 * SECOND_MS;
+const GRACE_FRACTION = 0.1;
+const RETRY_WITH_TOKEN_MS = 60 * SECOND_MS;
 
 export interface ServiceSessionClientOptions {
   baseUrl: string;
@@ -16,6 +22,8 @@ export interface ServiceSessionClientOptions {
 interface Session {
   token: string;
   expiresAt: number;
+  renewAt: number;
+  graceMs: number;
 }
 
 export class ServiceSessionClient {
@@ -25,6 +33,7 @@ export class ServiceSessionClient {
   private readonly timeoutMs: number;
   private session: Session | undefined;
   private exchanging: Promise<Session> | undefined;
+  private retryAt = Number.NEGATIVE_INFINITY;
 
   constructor(options: ServiceSessionClientOptions) {
     this.sessionUrl = `${options.baseUrl.replace(/\/+$/, '')}${SESSION_PATH}`;
@@ -34,11 +43,15 @@ export class ServiceSessionClient {
   }
 
   async getToken(): Promise<string> {
-    const session = this.session;
-    if (session !== undefined && Date.now() < session.expiresAt) {
-      return session.token;
+    const now = Date.now();
+    const session = this.usableSession(now);
+    if (session === undefined) {
+      return (await this.exchange()).token;
     }
-    return (await this.exchange()).token;
+    if (now >= session.renewAt) {
+      this.renewInBackground(now);
+    }
+    return session.token;
   }
 
   async fetch(input: string | URL, init: RequestInit = {}): Promise<Response> {
@@ -46,16 +59,47 @@ export class ServiceSessionClient {
     return fetch(input, withBearer(init, token));
   }
 
+  private usableSession(now: number): Session | undefined {
+    const session = this.session;
+    return session !== undefined && now < session.expiresAt - session.graceMs ? session : undefined;
+  }
+
+  private renewInBackground(now: number): void {
+    if (this.exchanging !== undefined || now < this.retryAt) {
+      return;
+    }
+    this.exchange().catch(() => undefined);
+  }
+
   private exchange(): Promise<Session> {
     this.exchanging ??= this.requestSession()
-      .then((session) => {
-        this.session = session;
-        return session;
-      })
+      .then(
+        (session) => {
+          this.session = session;
+          this.retryAt = Number.NEGATIVE_INFINITY;
+          return session;
+        },
+        (error: unknown) => {
+          this.recordFailure(error);
+          throw error;
+        },
+      )
       .finally(() => {
         this.exchanging = undefined;
       });
     return this.exchanging;
+  }
+
+  private recordFailure(error: unknown): void {
+    const now = Date.now();
+    this.retryAt = now + RETRY_WITH_TOKEN_MS;
+    Logger.warn('Service session exchange failed', {
+      url: this.sessionUrl,
+      audience: this.audience,
+      status: error instanceof ServiceSessionUnavailableError ? error.status : undefined,
+      reason: error instanceof Error ? error.message : 'unknown failure',
+      keepsCurrentToken: this.usableSession(now) !== undefined,
+    });
   }
 
   private async requestSession(): Promise<Session> {
@@ -66,7 +110,14 @@ export class ServiceSessionClient {
     const token = await readToken(response);
     const claims = decodeJwt(token);
     const lifetimeMs = (Number(claims.exp) - Number(claims.iat)) * SECOND_MS;
-    return { token, expiresAt: Date.now() + lifetimeMs };
+    const receivedAt = Date.now();
+    const renewFraction = RENEW_FROM_FRACTION + Math.random() * RENEW_SPREAD_FRACTION;
+    return {
+      token,
+      expiresAt: receivedAt + lifetimeMs,
+      renewAt: receivedAt + lifetimeMs * renewFraction,
+      graceMs: Math.min(MAX_GRACE_MS, lifetimeMs * GRACE_FRACTION),
+    };
   }
 
   private async post(): Promise<Response> {
