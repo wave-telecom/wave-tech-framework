@@ -1,7 +1,9 @@
+import { createServer, type Server } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { SignJWT } from 'jose';
 import { ServiceSessionClient } from './service-session-client';
-import { ServiceSessionUnavailableError } from './service-session-errors';
+import { ServiceSessionRejectedError, ServiceSessionUnavailableError } from './service-session-errors';
 import { setHookContext, setHookCorrelationId } from '../../core';
 import { Logger } from '../../core/logger';
 
@@ -16,7 +18,8 @@ const TWO_HOURS_S = 7_200;
 const SIGNING_SECRET = new TextEncoder().encode('test-signing-secret-of-enough-length');
 
 interface TokenShape {
-  typ?: string;
+  typ?: string | null;
+  claims?: Record<string, unknown>;
   aud?: unknown;
   lifetimeSeconds?: number;
   issuedAtSeconds?: number;
@@ -35,12 +38,13 @@ async function serviceToken(shape: TokenShape = {}): Promise<string> {
     iat,
     exp: iat + (shape.lifetimeSeconds ?? TWO_HOURS_S),
     aud: 'aud' in shape ? shape.aud : AUDIENCE,
+    ...shape.claims,
   };
   if (payload.aud === undefined) {
     delete payload.aud;
   }
   return new SignJWT(payload)
-    .setProtectedHeader({ alg: 'HS256', ...(shape.typ === undefined ? { typ: 'at+jwt' } : { typ: shape.typ }) })
+    .setProtectedHeader(shape.typ === null ? { alg: 'HS256' } : { alg: 'HS256', typ: shape.typ ?? 'at+jwt' })
     .sign(SIGNING_SECRET);
 }
 
@@ -445,5 +449,163 @@ describe('ServiceSessionClient - 401 from the Usage API', () => {
     expect(response.status).toBe(401);
     expect(network.sessionCalls).toHaveLength(1);
     expect(network.usageCalls).toHaveLength(1);
+  });
+});
+
+const responding = (body: string, status = 200): Responder => () =>
+  Promise.resolve(new Response(body, { status }));
+
+const failingTransport: Responder = () => Promise.reject(new TypeError('fetch failed'));
+
+type RequestHandler = Parameters<typeof createServer>[1];
+
+async function listen(handler: RequestHandler): Promise<{ server: Server; url: string }> {
+  const server = createServer(handler);
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  return { server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` };
+}
+
+const close = (server: Server): Promise<void> => new Promise((resolve) => {
+  server.closeAllConnections();
+  server.close(() => {
+    resolve();
+  });
+});
+
+describe('ServiceSessionClient - Auth API refusals without a loop', () => {
+  beforeEach(() => {
+    vi.spyOn(Logger, 'warn').mockImplementation(() => undefined);
+    vi.spyOn(Logger, 'error').mockImplementation(() => undefined);
+  });
+
+  it.each<[string, Responder]>([
+    ['a user token', issuing({ typ: 'JWT', aud: undefined })],
+    ['a token without typ', issuing({ typ: null })],
+    ['a token for another audience', issuing({ aud: 'wave-auth-api' })],
+    ['a token living 45 s', issuing({ lifetimeSeconds: 45 })],
+    ['a token without a numeric iat', issuing({ claims: { iat: 'yesterday' } })],
+    ['a body without token', responding('{}')],
+    ['a body that is not JSON', responding('<html>')],
+    ['a token that is not a JWT', responding('{"token":"not-a-jwt"}')],
+  ])('refuses %s and keeps no token', async (caseName, authApi) => {
+    network.authApi = authApi;
+    const client = createClient();
+
+    const failure = await client.getToken().catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(ServiceSessionRejectedError);
+    expect(network.usageCalls).toHaveLength(0);
+    network.authApi = issuing();
+    await expect(client.fetch(USAGE_URL)).rejects.toBe(failure);
+    expect(network.usageCalls).toHaveLength(0);
+  });
+
+  it.each<[string, Responder]>([
+    ['a token with the audience among others', issuing({ aud: [AUDIENCE, 'x'] })],
+    ['an application/at+jwt type', issuing({ typ: 'application/at+jwt' })],
+    ['an upper case type', issuing({ typ: 'AT+JWT' })],
+    ['a token living 60 s', issuing({ lifetimeSeconds: 60 })],
+  ])('accepts %s', async (caseName, authApi) => {
+    network.authApi = authApi;
+
+    await expect(createClient().getToken()).resolves.toEqual(expect.any(String));
+  });
+
+  it.each([400, 401, 403, 404, 405, 301, 302, 307, 308, 201])(
+    'treats a %s from the exchange as a refusal remembered for 60 s', async (status) => {
+      network.authApi = answering(status);
+      const client = createClient();
+
+      for (let call = 0; call < 300; call += 1) {
+        await expect(client.fetch(USAGE_URL)).rejects.toBeInstanceOf(ServiceSessionRejectedError);
+        advance(199);
+      }
+      expect(network.sessionCalls).toHaveLength(1);
+      expect(network.usageCalls).toHaveLength(0);
+      expect(Logger.error).toHaveBeenCalledWith(
+        'Service session rejected by the Auth API',
+        expect.objectContaining({ status, audience: AUDIENCE, url: SESSION_URL }),
+      );
+
+      advance(MINUTE);
+      await client.getToken().catch(() => undefined);
+      expect(network.sessionCalls).toHaveLength(2);
+    });
+
+  it.each<[string, Responder]>([
+    ['a 503', answering(503)],
+    ['a 500', answering(500)],
+    ['a 429', answering(429)],
+    ['a transport failure', failingTransport],
+  ])('treats %s without a token as unavailable for 5 s', async (caseName, authApi) => {
+    network.authApi = authApi;
+    const client = createClient();
+
+    await expect(client.getToken()).rejects.toBeInstanceOf(ServiceSessionUnavailableError);
+    advance(4_999);
+    await expect(client.getToken()).rejects.toBeInstanceOf(ServiceSessionUnavailableError);
+    expect(network.sessionCalls).toHaveLength(1);
+    expect(Logger.warn).toHaveBeenCalledWith(
+      'Service session exchange failed',
+      expect.objectContaining({ audience: AUDIENCE, keepsCurrentToken: false }),
+    );
+
+    network.authApi = issuing();
+    advance(1);
+    await expect(client.getToken()).resolves.toEqual(expect.any(String));
+    expect(network.sessionCalls).toHaveLength(2);
+  });
+
+  it('gives up on an Auth API slower than the timeout as unavailable', async () => {
+    vi.unstubAllGlobals();
+    const { server, url } = await listen(() => undefined);
+    try {
+      const client = new ServiceSessionClient({
+        baseUrl: url,
+        audience: AUDIENCE,
+        apiKey: API_KEY,
+        timeoutMs: 50,
+      });
+
+      await expect(client.getToken()).rejects.toBeInstanceOf(ServiceSessionUnavailableError);
+    } finally {
+      await close(server);
+    }
+  });
+
+  it('never follows a redirect, so the key does not reach another host', async () => {
+    vi.unstubAllGlobals();
+    const elsewhere = { requests: 0 };
+    const other = await listen((request, response) => {
+      elsewhere.requests += 1;
+      response.end('{}');
+    });
+    const auth = await listen((request, response) => {
+      response.writeHead(307, { location: `${other.url}/auth/session` }).end();
+    });
+    try {
+      const client = new ServiceSessionClient({
+        baseUrl: auth.url,
+        audience: AUDIENCE,
+        apiKey: API_KEY,
+      });
+
+      const failure = await client.getToken().catch((error: unknown) => error);
+
+      expect(failure).toBeInstanceOf(ServiceSessionRejectedError);
+      expect((failure as ServiceSessionRejectedError).status).toBe(307);
+      expect(elsewhere.requests).toBe(0);
+    } finally {
+      await close(auth.server);
+      await close(other.server);
+    }
+  });
+
+  it('makes no call to the Auth API when it is created', () => {
+    createClient();
+
+    expect(network.sessionCalls).toHaveLength(0);
   });
 });

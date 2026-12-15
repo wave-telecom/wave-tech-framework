@@ -1,7 +1,7 @@
-import { decodeJwt } from 'jose';
+import { decodeJwt, decodeProtectedHeader, type JWTPayload } from 'jose';
 import { correlationHeaders } from '../../auth-permission/shared/correlation-headers';
 import { Logger } from '../../core/logger';
-import { ServiceSessionUnavailableError } from './service-session-errors';
+import { ServiceSessionRejectedError, ServiceSessionUnavailableError } from './service-session-errors';
 
 const SESSION_PATH = '/auth/session';
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -11,6 +11,13 @@ const RENEW_SPREAD_FRACTION = 0.1;
 const MAX_GRACE_MS = 30 * SECOND_MS;
 const GRACE_FRACTION = 0.1;
 const RETRY_WITH_TOKEN_MS = 60 * SECOND_MS;
+const RETRY_AFTER_REJECTION_MS = 60 * SECOND_MS;
+const RETRY_WITHOUT_TOKEN_MS = 5 * SECOND_MS;
+const MIN_LIFETIME_S = 60;
+const ACCESS_TOKEN_TYPE = 'at+jwt';
+const OK = 200;
+const TOO_MANY_REQUESTS = 429;
+const SERVER_ERROR = 500;
 const FORCED_RENEWAL_INTERVAL_MS = 60 * SECOND_MS;
 const UNAUTHORIZED = 401;
 
@@ -19,6 +26,13 @@ export interface ServiceSessionClientOptions {
   audience: string;
   apiKey: string;
   timeoutMs?: number;
+}
+
+type SessionError = ServiceSessionRejectedError | ServiceSessionUnavailableError;
+
+interface Failure {
+  error: SessionError;
+  retryAt: number;
 }
 
 interface Session {
@@ -35,7 +49,7 @@ export class ServiceSessionClient {
   private readonly timeoutMs: number;
   private session: Session | undefined;
   private exchanging: Promise<Session> | undefined;
-  private retryAt = Number.NEGATIVE_INFINITY;
+  private failure: Failure | undefined;
   private lastForcedAt = Number.NEGATIVE_INFINITY;
 
   constructor(options: ServiceSessionClientOptions) {
@@ -93,21 +107,32 @@ export class ServiceSessionClient {
   }
 
   private renewInBackground(now: number): void {
-    if (this.exchanging !== undefined || now < this.retryAt) {
+    if (this.exchanging !== undefined || this.coolingDown(now)) {
       return;
     }
     this.exchange().catch(() => undefined);
   }
 
+  private coolingDown(now: number): boolean {
+    return this.failure !== undefined && now < this.failure.retryAt;
+  }
+
   private exchange(): Promise<Session> {
-    this.exchanging ??= this.requestSession()
+    if (this.exchanging !== undefined) {
+      return this.exchanging;
+    }
+    if (this.failure !== undefined && this.coolingDown(Date.now())) {
+      return Promise.reject(this.failure.error);
+    }
+    this.exchanging = this.requestSession()
       .then(
         (session) => {
           this.session = session;
-          this.retryAt = Number.NEGATIVE_INFINITY;
+          this.failure = undefined;
           return session;
         },
-        (error: unknown) => {
+        (cause: unknown) => {
+          const error = asSessionError(cause);
           this.recordFailure(error);
           throw error;
         },
@@ -118,26 +143,40 @@ export class ServiceSessionClient {
     return this.exchanging;
   }
 
-  private recordFailure(error: unknown): void {
+  private recordFailure(error: SessionError): void {
     const now = Date.now();
-    this.retryAt = now + RETRY_WITH_TOKEN_MS;
-    Logger.warn('Service session exchange failed', {
+    const keepsCurrentToken = this.usableSession(now) !== undefined;
+    const rejected = error instanceof ServiceSessionRejectedError;
+    const delay = rejected
+      ? RETRY_AFTER_REJECTION_MS
+      : keepsCurrentToken ? RETRY_WITH_TOKEN_MS : RETRY_WITHOUT_TOKEN_MS;
+    this.failure = { error, retryAt: now + delay };
+    const metadata = {
       url: this.sessionUrl,
       audience: this.audience,
-      status: error instanceof ServiceSessionUnavailableError ? error.status : undefined,
-      reason: error instanceof Error ? error.message : 'unknown failure',
-      keepsCurrentToken: this.usableSession(now) !== undefined,
-    });
+      status: error.status,
+      reason: error.reason,
+      keepsCurrentToken,
+    };
+    if (rejected) {
+      Logger.error('Service session rejected by the Auth API', metadata);
+    } else {
+      Logger.warn('Service session exchange failed', metadata);
+    }
   }
 
   private async requestSession(): Promise<Session> {
     const response = await this.post();
-    if (!response.ok) {
-      throw new ServiceSessionUnavailableError(`${this.sessionUrl} responded ${response.status}`, response.status);
+    const status = response.status;
+    if (status === TOO_MANY_REQUESTS || status >= SERVER_ERROR) {
+      throw new ServiceSessionUnavailableError(`${this.sessionUrl} responded ${status}`, status);
+    }
+    if (status !== OK) {
+      await response.body?.cancel();
+      throw new ServiceSessionRejectedError(`${this.sessionUrl} responded ${status}`, status);
     }
     const token = await readToken(response);
-    const claims = decodeJwt(token);
-    const lifetimeMs = (Number(claims.exp) - Number(claims.iat)) * SECOND_MS;
+    const lifetimeMs = this.lifetimeOf(token) * SECOND_MS;
     const receivedAt = Date.now();
     const renewFraction = RENEW_FROM_FRACTION + Math.random() * RENEW_SPREAD_FRACTION;
     return {
@@ -146,6 +185,24 @@ export class ServiceSessionClient {
       renewAt: receivedAt + lifetimeMs * renewFraction,
       graceMs: Math.min(MAX_GRACE_MS, lifetimeMs * GRACE_FRACTION),
     };
+  }
+
+  private lifetimeOf(token: string): number {
+    const { header, claims } = decode(token);
+    if (!isAccessTokenType(header)) {
+      throw rejectedToken('the session token is not typ at+jwt');
+    }
+    if (!audienceIncludes(claims.aud, this.audience)) {
+      throw rejectedToken(`the session token is not for the ${this.audience} audience`);
+    }
+    if (typeof claims.iat !== 'number' || typeof claims.exp !== 'number') {
+      throw rejectedToken('the session token carries no numeric iat and exp');
+    }
+    const lifetime = claims.exp - claims.iat;
+    if (lifetime < MIN_LIFETIME_S) {
+      throw rejectedToken(`the session token lives ${lifetime} s, under ${MIN_LIFETIME_S} s`);
+    }
+    return lifetime;
   }
 
   private async post(): Promise<Response> {
@@ -185,12 +242,40 @@ const isReplayable = (body: RequestInit['body']): boolean =>
   body instanceof FormData;
 
 const readToken = async (response: Response): Promise<string> => {
-  const body: unknown = await response.json();
-  if (typeof body !== 'object' || body === null || typeof (body as { token?: unknown }).token !== 'string') {
-    throw new ServiceSessionUnavailableError('the session response carries no token');
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    throw rejectedToken('the session response is not JSON');
   }
-  return (body as { token: string }).token;
+  const token = typeof body === 'object' && body !== null ? (body as { token?: unknown }).token : undefined;
+  if (typeof token !== 'string') {
+    throw rejectedToken('the session response carries no token');
+  }
+  return token;
 };
+
+const decode = (token: string): { header: { typ?: unknown }; claims: JWTPayload } => {
+  try {
+    return { header: decodeProtectedHeader(token), claims: decodeJwt(token) };
+  } catch {
+    throw rejectedToken('the session token is not a JWT');
+  }
+};
+
+const isAccessTokenType = ({ typ }: { typ?: unknown }): boolean =>
+  typeof typ === 'string' && typ.toLowerCase().replace(/^application\//, '') === ACCESS_TOKEN_TYPE;
+
+const audienceIncludes = (aud: JWTPayload['aud'], audience: string): boolean =>
+  Array.isArray(aud) ? aud.includes(audience) : aud === audience;
+
+const rejectedToken = (reason: string): ServiceSessionRejectedError =>
+  new ServiceSessionRejectedError(reason, OK);
+
+const asSessionError = (cause: unknown): SessionError =>
+  cause instanceof ServiceSessionRejectedError || cause instanceof ServiceSessionUnavailableError
+    ? cause
+    : new ServiceSessionUnavailableError(describeFailure(cause));
 
 const describeFailure = (cause: unknown): string =>
   cause instanceof Error ? `${cause.name}: ${cause.message}` : 'unknown transport failure';
