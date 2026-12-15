@@ -3,6 +3,7 @@ import { SignJWT } from 'jose';
 import { ServiceSessionClient } from './service-session-client';
 import { ServiceSessionUnavailableError } from './service-session-errors';
 import { setHookContext, setHookCorrelationId } from '../../core';
+import { Logger } from '../../core/logger';
 
 const BASE_URL = 'https://auth.internal.example';
 const SESSION_URL = `${BASE_URL}/auth/session`;
@@ -55,6 +56,16 @@ type Responder = (call: Call) => Promise<Response>;
 
 const issuing = (shape: TokenShape = {}): Responder => async () =>
   new Response(JSON.stringify({ token: await serviceToken(shape) }), { status: 200 });
+
+const hanging: Responder = () => new Promise<Response>(() => undefined);
+
+const flush = (): Promise<void> => new Promise((resolve) => {
+  setImmediate(resolve);
+});
+
+const advance = (ms: number): void => {
+  vi.setSystemTime(Date.now() + ms);
+};
 
 const answering = (status: number): Responder => () => Promise.resolve(new Response('{}', { status }));
 
@@ -198,5 +209,110 @@ describe('ServiceSessionClient - one token per instance', () => {
     expect(call.headers.get('authorization')).toBe(`Bearer ${await client.getToken()}`);
     expect(call.headers.get('x-api-key')).toBeNull();
     expect(call.headers.get('x-tenant-id')).toBe('sabesp');
+  });
+});
+
+describe('ServiceSessionClient - renewal before expiry', () => {
+  it.each([
+    [0, TWO_HOURS_S, 5_400],
+    [0.999_999, TWO_HOURS_S, 6_120],
+    [0, 600, 450],
+    [0.999_999, 600, 510],
+  ])('draws the renewal point from 75%% to 85%% of the lifetime (random %s, %ss token -> %ss)',
+    async (random, lifetimeSeconds, renewAtSeconds) => {
+      vi.spyOn(Math, 'random').mockReturnValue(random);
+      network.authApi = issuing({ lifetimeSeconds });
+      const client = createClient();
+      await client.getToken();
+
+      advance(renewAtSeconds * SECOND - 2 * SECOND);
+      await client.getToken();
+      await flush();
+      expect(network.sessionCalls).toHaveLength(1);
+
+      advance(2 * SECOND);
+      await client.getToken();
+      await flush();
+      expect(network.sessionCalls).toHaveLength(2);
+    });
+
+  it('keeps answering with the current token while one background renewal runs', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const client = createClient();
+    const first = await client.getToken();
+    network.authApi = hanging;
+
+    advance(5_400 * SECOND);
+    for (let call = 0; call < 20; call += 1) {
+      await client.fetch(USAGE_URL);
+    }
+
+    expect(network.sessionCalls).toHaveLength(2);
+    expect(network.bearers()).toEqual(Array.from({ length: 20 }, () => `Bearer ${first}`));
+  });
+
+  it('switches to the renewed token once the background renewal lands', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const client = createClient();
+    const first = await client.getToken();
+
+    advance(5_400 * SECOND);
+    await client.getToken();
+
+    await vi.waitFor(async () => {
+      expect(await client.getToken()).not.toBe(first);
+    });
+    expect(network.sessionCalls).toHaveLength(2);
+  });
+
+  it('waits for a new token once the remaining life is within 30 s on a 2 h token', async () => {
+    const client = createClient();
+    const first = await client.getToken();
+
+    advance((TWO_HOURS_S - 30) * SECOND);
+    const next = await client.getToken();
+
+    expect(next).not.toBe(first);
+    expect(network.sessionCalls).toHaveLength(2);
+  });
+
+  it('scales the grace to 10% of a short token so its renewal still does not pause calls', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0.999_999);
+    network.authApi = issuing({ lifetimeSeconds: 120 });
+    const client = createClient();
+    const first = await client.getToken();
+    network.authApi = hanging;
+
+    advance(107 * SECOND);
+    expect(await client.getToken()).toBe(first);
+
+    network.authApi = issuing({ lifetimeSeconds: 120 });
+    const waiting = createClient();
+    const firstOfWaiting = await waiting.getToken();
+    advance(108 * SECOND);
+    expect(await waiting.getToken()).not.toBe(firstOfWaiting);
+  });
+
+  it('keeps the current token through an Auth API outage and retries at most once a minute', async () => {
+    vi.spyOn(Math, 'random').mockReturnValue(0);
+    const warn = vi.spyOn(Logger, 'warn').mockImplementation(() => undefined);
+    const client = createClient();
+    const first = await client.getToken();
+    network.authApi = answering(503);
+
+    advance(5_400 * SECOND);
+    for (let elapsed = 0; elapsed < 20 * MINUTE; elapsed += 10 * SECOND) {
+      await client.fetch(USAGE_URL);
+      await flush();
+      advance(10 * SECOND);
+    }
+
+    expect(new Set(network.bearers())).toEqual(new Set([`Bearer ${first}`]));
+    expect(network.sessionCalls.length - 1).toBeLessThanOrEqual(20);
+    expect(network.sessionCalls.length - 1).toBeGreaterThanOrEqual(19);
+    expect(warn).toHaveBeenCalled();
+    const logged = JSON.stringify(warn.mock.calls);
+    expect(logged).not.toContain(first);
+    expect(logged).not.toContain(API_KEY);
   });
 });
