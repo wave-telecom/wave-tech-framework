@@ -4,6 +4,8 @@ import { SessionTokenInvalidError } from '../errors/session-token-invalid-error'
 import { PermissionValidatorUnavailableError } from '../errors/permission-validator-unavailable-error';
 import { JwksCache, JwksUnavailableError } from './jwks-cache';
 import type { ServiceTokenClaims, ServiceTokenVerifier } from './service-token-verifier';
+import { describeFailure } from '../shared/describe-failure';
+import { requireNonEmpty } from '../shared/require-non-empty';
 
 const JWKS_PATH = '/.well-known/jwks.json';
 const ALGORITHMS = ['RS256', 'ES256'];
@@ -29,9 +31,9 @@ export class WaveAuthServiceTokenVerifier implements ServiceTokenVerifier {
   private readonly jwks: JwksCache;
 
   constructor(options: WaveAuthServiceTokenVerifierOptions) {
-    const baseUrl = requireOption(options.baseUrl, 'baseUrl');
-    this.issuer = requireOption(options.issuer, 'issuer');
-    this.audience = requireOption(options.audience, 'audience');
+    const baseUrl = requireNonEmpty(options.baseUrl, 'baseUrl', 'WaveAuthServiceTokenVerifier');
+    this.issuer = requireNonEmpty(options.issuer, 'issuer', 'WaveAuthServiceTokenVerifier');
+    this.audience = requireNonEmpty(options.audience, 'audience', 'WaveAuthServiceTokenVerifier');
     this.jwks = new JwksCache(new URL(`${baseUrl.replace(/\/+$/, '')}${JWKS_PATH}`));
   }
 
@@ -70,13 +72,3 @@ export class WaveAuthServiceTokenVerifier implements ServiceTokenVerifier {
     }
   }
 }
-
-function requireOption(value: string, name: string): string {
-  if (typeof value !== 'string' || value.trim().length === 0) {
-    throw new Error(`WaveAuthServiceTokenVerifier requires a non-empty ${name}`);
-  }
-  return value;
-}
-
-const describeFailure = (cause: unknown): string =>
-  cause instanceof Error ? `${cause.name}: ${cause.message}` : 'unknown verification failure';

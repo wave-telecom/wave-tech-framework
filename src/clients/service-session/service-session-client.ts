@@ -2,6 +2,8 @@ import { decodeJwt, decodeProtectedHeader, type JWTPayload } from 'jose';
 import { correlationHeaders } from '../../auth-permission/shared/correlation-headers';
 import { Logger } from '../../core/logger';
 import { ServiceSessionRejectedError, ServiceSessionUnavailableError } from './service-session-errors';
+import { describeFailure } from '../../auth-permission/shared/describe-failure';
+import { requireNonEmpty } from '../../auth-permission/shared/require-non-empty';
 
 const SESSION_PATH = '/auth/session';
 const DEFAULT_TIMEOUT_MS = 5_000;
@@ -56,8 +58,8 @@ export class ServiceSessionClient {
 
   constructor(options: ServiceSessionClientOptions) {
     this.sessionUrl = `${requireBaseUrl(options.baseUrl).replace(/\/+$/, '')}${SESSION_PATH}`;
-    this.audience = requireText(options.audience, 'audience');
-    this.apiKey = requireText(options.apiKey, 'apiKey');
+    this.audience = requireNonEmpty(options.audience, 'audience', 'ServiceSessionClient');
+    this.apiKey = requireNonEmpty(options.apiKey, 'apiKey', 'ServiceSessionClient');
     this.timeoutMs = requireTimeout(options.timeoutMs);
     this.warnOnSecondInstance();
   }
@@ -260,13 +262,6 @@ const parseUrl = (value: string): URL | undefined => {
   }
 };
 
-const requireText = (value: unknown, name: string): string => {
-  if (typeof value !== 'string' || value.trim().length === 0) {
-    throw new Error(`ServiceSessionClient requires a non-empty ${name}`);
-  }
-  return value;
-};
-
 const requireTimeout = (timeoutMs: unknown): number => {
   if (timeoutMs === undefined) {
     return DEFAULT_TIMEOUT_MS;
@@ -335,6 +330,3 @@ const asSessionError = (cause: unknown): SessionError =>
   cause instanceof ServiceSessionRejectedError || cause instanceof ServiceSessionUnavailableError
     ? cause
     : new ServiceSessionUnavailableError(describeFailure(cause));
-
-const describeFailure = (cause: unknown): string =>
-  cause instanceof Error ? `${cause.name}: ${cause.message}` : 'unknown transport failure';
